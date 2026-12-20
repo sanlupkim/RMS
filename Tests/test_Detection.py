@@ -509,6 +509,19 @@ def test_curved_track_is_kept_whole(tmp_path):
     assert len(np.unique(frames)) == len(frames)
 
 
+def test_extended_pieces_of_a_curved_track_are_one_detection(tmp_path):
+    """ The pieces of an arc meet when extendTrack adds the frames between them, and are then merged. """
+
+    always = lambda frame: True
+    angles = np.radians(np.linspace(-25, 25, 9))
+    points = [(160 + 200*np.sin(a), 60 + 200*(1 - np.cos(a))) for a in angles]
+    arc = [points[i] + points[i + 1] + (40 + 10*i, 49 + 10*i, always) for i in range(8)]
+
+    detections = detectTracks(str(tmp_path), arc)
+    assert len(detections) == 1
+    assert len(detections[0]) >= 70
+
+
 def test_same_object_found_twice_on_a_curved_track():
     """ Two detections of one object on a circle are one event, two objects 30 px apart are not. """
 
