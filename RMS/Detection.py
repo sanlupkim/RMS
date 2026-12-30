@@ -875,6 +875,35 @@ def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None, connec
     return detections
 
 
+# Position of a bright object in an FR frame, see brightCore: fraction of its peak, and smallest number of pixels.
+#   On the FR files of 21 nights fewer pixels make the position of an ordinary meteor noisier
+FR_CORE_FRACTION = 0.65
+FR_CORE_MIN_PIXELS = 49
+
+
+def brightCore(signal, fraction, min_pixels):
+    """ The bright core of an object: the pixels above a fraction of its peak, or the brightest min_pixels ones
+        if there are fewer above it. A fireball lights the clouds and the haze around it, or has a halo in the
+        lens, and their light pulls the centroid of all of its pixels to the side. A smaller object is its own
+        core. All bright parts are taken, as the brightest one is a different one in every frame for the lights
+        of a plane.
+
+    Arguments:
+        signal: [ndarray] Light of the object over the background, 0 outside of it.
+        fraction: [float] Threshold as a fraction of the peak.
+        min_pixels: [int] Smallest number of pixels of the core.
+
+    Return:
+        [ndarray] Boolean mask of the core.
+    """
+
+    lit = signal > 0
+    if np.count_nonzero(lit) <= min_pixels:
+        return lit
+
+    return signal >= min(fraction*np.max(signal), np.partition(signal[lit], -min_pixels)[-min_pixels])
+
+
 def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, dark=None, edge_filter=None):
     """ Centroids and photometry of a detection from the raw frames of the FR file, where it has them.
 
@@ -884,9 +913,12 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     pulls the centroid forward. The FR file has the whole frames of the cutouts. In every frame of the
     detection with a cutout holding it, the object is the group of threshold passers (k1_det, j1_det, over
     the avepixel and the stdpixel of the FF file) nearest to the centroid of the FF file or to the track of
-    the detection, at most merge_det_max_distance px from it. Its centroid, intensity, background, SNR and
-    saturated pixels are computed as from the FF file, on the frame calibrated (dark, flat, mask, gamma) as
-    the FF file was. Frames inside the detection without a centroid, e.g. between merged pieces, are added.
+    the detection, at most merge_det_max_distance px from it. Its centroid (of its bright core, see brightCore), intensity, background,
+    SNR and saturated pixels are computed as from the FF file, on the frame calibrated (dark, flat, mask,
+    gamma) as the FF file was. Frames inside the detection without a centroid, e.g. between merged pieces, are
+    added. Frames in which the core is too close to the edge or the mask are removed, and so are the frames
+    before and after the ones of the FR file whose centroid of the FF file is off the track: on the FF file
+    these are the glow of a fireball which is itself outside of the image.
 
     Only for 8-bit FF files (the FR frames are 8-bit) of progressive video.
 
@@ -941,7 +973,7 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     cutouts = {int(t): (int(yc) - int(size)//2, int(xc) - int(size)//2, frame)
         for t, yc, xc, size, frame in zip(fr.t[line], fr.yc[line], fr.xc[line], fr.size[line], fr.frames[line])}
 
-    replaced = 0
+    from_fr = []
     for i in range(int(centroids[0, 1]), int(centroids[-1, 1]) + 1):
 
         if i not in cutouts:
@@ -997,8 +1029,9 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
             frame = Image.gammaCorrectionImage(frame, config.gamma, wp=gamma_wp, out_type=np.float32)
         signal = np.clip(frame - avepixel_gamma[y_a:y_b, x_a:x_b], 0, None)*source
 
-        # Centroid weighted as on the FF file, by the signal over the standard deviation
-        weights = signal/stdpixel_gamma[y_a:y_b, x_a:x_b]
+        # Centroid of the bright core, weighted as on the FF file, by the signal over the standard deviation
+        core = brightCore(signal, FR_CORE_FRACTION, FR_CORE_MIN_PIXELS)
+        weights = signal*core/stdpixel_gamma[y_a:y_b, x_a:x_b]
         weights_sum = np.sum(weights)
         if weights_sum == 0:
             continue
@@ -1010,6 +1043,7 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
         if edge_filter is not None:
             _, valid = edge_filter.filterCoordinates(np.array([[x_centroid, y_centroid]]))
             if not valid[0]:
+                rows.pop(i, None)
                 continue
 
         intensity = int(np.sum(signal))
@@ -1028,9 +1062,27 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
 
         rows[i] = np.array([frame_no, i, x_centroid, y_centroid, intensity, background_intensity, snr,
             saturated_count], dtype=np.float64)
-        replaced += 1
+        from_fr.append(i)
 
-    logDebug('Centroids from the FR file: {:d} frames'.format(replaced))
+    logDebug('Centroids from the FR file: {:d} frames'.format(len(from_fr)))
+
+    # Frames only the FF file has, before and after the ones from the FR file, have to lie on the track of the
+    #   nearest of those, within the tolerance of sameEvent
+    if len(from_fr) >= MERGE_MIN_CENTROIDS_DIRECTION:
+        for near, outside in ((from_fr[:MERGE_MIN_CENTROIDS_DIRECTION], [i for i in rows if i < from_fr[0]]),
+                (from_fr[-MERGE_MIN_CENTROIDS_DIRECTION:], [i for i in rows if i > from_fr[-1]])):
+
+            x_near = np.polyfit(near, [rows[i][2] for i in near], 1)
+            y_near = np.polyfit(near, [rows[i][3] for i in near], 1)
+            for i in outside:
+                carried = min(abs(i - near[0]), abs(i - near[-1]))
+                tolerance = config.merge_det_max_distance + 0.1*np.hypot(x_near[0], y_near[0])*carried
+                if np.hypot(np.polyval(x_near, i) - rows[i][2], np.polyval(y_near, i) - rows[i][3]) > tolerance:
+                    del rows[i]
+
+    # A short meteor at the edge is kept as it was found rather than cut below the smallest detection
+    if len(rows) < config.line_minimum_frame_range_det:
+        return centroids
 
     return np.array([rows[i] for i in sorted(rows)])
 
