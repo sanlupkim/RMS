@@ -370,3 +370,36 @@ def test_two_meteors_one_after_another_on_one_line(tmp_path):
     assert len(detections) == 2
     assert detections[0][-1, 0] <= 81
     assert detections[1][0, 0] >= 99
+
+
+def test_curved_track_is_kept_whole(tmp_path):
+    """ An object flying along an arc (a bird) is found along several lines, and most of it was lost. The
+        pieces differ in direction; no frame of it is reported twice. """
+
+    always = lambda frame: True
+    angles = np.radians(np.linspace(-25, 25, 9))
+    points = [(160 + 200*np.sin(a), 60 + 200*(1 - np.cos(a))) for a in angles]
+    arc = [points[i] + points[i + 1] + (40 + 10*i, 49 + 10*i, always) for i in range(8)]
+
+    detections = detectTracks(str(tmp_path), arc)
+    frames = np.concatenate([np.round(np.array(detection)[:, 0]) for detection in detections])
+    assert len(detections) <= 2
+    assert len(np.unique(frames)) >= 70
+    assert len(np.unique(frames)) == len(frames)
+
+
+def test_same_object_found_twice_on_a_curved_track():
+    """ Two detections of one object on a circle are one event, two objects 30 px apart are not. """
+
+    frames = np.arange(100, dtype=np.float64)
+    angle = frames*0.02
+    whole = np.column_stack([frames, frames, 300 + 200*np.sin(angle), 300 - 200*np.cos(angle),
+        np.full(100, 100.), np.zeros(100), np.full(100, 5.), np.zeros(100)])
+    piece = whole[:35].copy()
+    piece[:, 2] += 4
+    beside = whole[:35].copy()
+    beside[:, 2] += 30
+
+    config = cr.Config()
+    assert Detection.sameEvent(whole, piece, config)
+    assert not Detection.sameEvent(whole, beside, config)

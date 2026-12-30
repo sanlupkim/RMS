@@ -643,6 +643,34 @@ def apartInSameFrames(centroids1, centroids2, max_distance):
     return np.median(np.hypot(shared[:, 2] - x, shared[:, 3] - y)) > max_distance
 
 
+def togetherInSameFrames(centroids1, centroids2, max_distance):
+    """ Check if two detections are the same object found twice: most centroids of the shorter one are in the
+        frames of the longer one, and lie within max_distance px (median) of its position at the same time.
+        Unlike a fit of the motion it holds on a curved track too.
+
+    Arguments:
+        centroids1: [ndarray] Centroids of the first detection, all columns (frame, sequence number, X, Y,
+            ...), sorted by frame.
+        centroids2: [ndarray] Centroids of the second detection, the same way.
+        max_distance: [float] Largest median distance of one object (px).
+
+    Return:
+        [bool] True if they are together in at least 3 shared frames.
+    """
+
+    if len(centroids1) < len(centroids2):
+        centroids1, centroids2 = centroids2, centroids1
+
+    shared = centroids2[(centroids2[:, 0] >= centroids1[0, 0] - 0.5) & (centroids2[:, 0] <= centroids1[-1, 0] + 0.5)]
+    if (len(shared) < 3) or (2*len(shared) < len(centroids2)):
+        return False
+
+    x = np.interp(shared[:, 0], centroids1[:, 0], centroids1[:, 2])
+    y = np.interp(shared[:, 0], centroids1[:, 0], centroids1[:, 3])
+
+    return np.median(np.hypot(shared[:, 2] - x, shared[:, 3] - y)) <= max_distance
+
+
 def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=None):
     """ Check if two detections in one image are pieces of one moving object: a bright meteor found as two
         or three lines, or a plane broken up by its blinking lights.
@@ -655,7 +683,8 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=N
         object). Two meteors at the same
         time are in different places, and a second meteor on the same line at another speed is not where the
         first one would be. Pieces long enough to have a direction must also move in the same direction
-        (vect_angle_thresh) at a similar speed.
+        (vect_angle_thresh) at a similar speed. Pieces in the same frames and the same place are one object
+        without these checks (see togetherInSameFrames).
 
         If both detections lie in the cutouts of one FR line (see frLineOf), the fireball detection of the
         capture followed them as one object, and that is enough instead of the gap and the track: a bright
@@ -688,6 +717,10 @@ def sameEvent(centroids1, centroids2, config, fr_lines=(None, None), connected=N
     gap = max(centroids2[0, 0] - centroids1[-1, 0], centroids1[0, 0] - centroids2[-1, 0])
     if (gap > config.merge_det_max_gap) and (not one_fr_line):
         return False
+
+    # The same object found twice, along two lines of a curved track or in the glow of a fireball
+    if togetherInSameFrames(centroids1, centroids2, 2*config.merge_det_max_distance):
+        return True
 
     # The same direction and a similar speed, when both pieces are long enough and move enough to have one
     v1, v2 = trackVelocity(centroids1), trackVelocity(centroids2)
@@ -1873,10 +1906,11 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
                 logDebug('No temporal propagation found!')
 
 
-        # Merge similar lines in 3D, only lines which both lie in the stripe the merged line is centroided in
-        #   (stripe_width_factor 1.5 below, half of the stripe on each side of the line)
+        # Merge similar lines in 3D, only lines which both lie as close to the merged line as its points have to
+        #   (getAllPoints below): the lines along a curved track, of a bird or in a wide field, merged into one
+        #   chord lost the points between its ends. Their detections are joined in mergeDetections
         filtered_lines = merge3DLines(filtered_lines, config.vect_angle_thresh,
-            max_distance=1.5*config.stripe_width/2)
+            max_distance=np.sqrt(config.distance_threshold_det))
 
         # logDebug('after filtering:')
         # logDebug(filtered_lines)
