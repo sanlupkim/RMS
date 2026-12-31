@@ -130,3 +130,71 @@ def test_frames_added_after_the_flare():
     assert np.array_equal(result[-3:, 2:4], added[-3:, 2:4])
     assert np.max(np.hypot(*(result[:, 2:4] - track).T)) < 17
     assert np.min(result[20:, 4]) > 1000
+
+
+def _flare(last_seen):
+    """ A fireball which flares in frames 65-67 and leaves a fading trail there; it is seen up to last_seen. The
+        centroids are of all of its light, as frCentroids gives them for a large object. """
+
+    fr, img_handle, centroids = _fireball(_position, 0)
+    for k, i in enumerate(FRAMES):
+        frame = np.zeros((NROWS, NCOLS))
+        if i <= last_seen:
+            frame += _blob(*_position(i), sigma=3., peak=(900 if 65 <= i <= 67 else 200))
+        if i >= 65:
+            for j in (65, 66, 67):
+                frame += _blob(*_position(j), sigma=3., peak=(500*0.85**(i - 65) if j <= i else 0))
+
+        fr.frames[0][k][40:-40] = np.clip(20 + frame, 0, 255).astype(np.uint8)
+        light = np.clip(20 + frame, 0, 255) - 20
+        ys, xs = np.mgrid[:NROWS, :NCOLS]
+        centroids[k, 2:5] = np.sum(light*xs)/light.sum(), np.sum(light*ys)/light.sum(), light.sum()
+        centroids[k, 7] = np.count_nonzero(light >= 230)
+
+    return fr, img_handle, centroids
+
+
+def _alongTrack(rows):
+    """ How far the centroids are from the fireball, along its track and across it. """
+
+    offset = rows[:, 2:4] - np.array([_position(i) for i in rows[:, 1]])
+    along = np.array([6., 3.])/np.hypot(6., 3.)
+
+    return np.dot(offset, along), np.dot(offset, np.array([-along[1], along[0]]))
+
+
+def test_fireball_is_followed_after_its_flare():
+    """ The trail of the flare does not hold the centroid back. """
+
+    fr, img_handle, centroids = _flare(FRAMES[-1])
+    assert np.min(_alongTrack(centroids)[0]) < -15
+
+    result = Detection.followAfterFlare(centroids, fr, 0, img_handle, _config())
+    along, across = _alongTrack(result)
+
+    assert np.array_equal(result[:, 1], FRAMES)
+    assert np.max(np.abs(along)) < 3
+    assert np.max(np.abs(across)) < 1
+
+    # The photometry and the frames before the flare are not changed
+    assert np.array_equal(result[:, 4:], centroids[:, 4:])
+    assert np.array_equal(result[:15], centroids[:15])
+
+
+def test_track_ends_when_only_the_trail_is_left():
+    fr, img_handle, centroids = _flare(73)
+    result = Detection.followAfterFlare(centroids, fr, 0, img_handle, _config())
+
+    assert result[-1, 1] in (73, 74)
+    assert np.max(np.abs(_alongTrack(result)[0])) < 4
+
+
+def test_no_flare_no_change():
+    """ An object of a steady brightness, or one without an FR line, keeps its centroids. """
+
+    fr, img_handle, centroids = _fireball(_position, 12)
+    centroids[:, 7] = 50
+    assert Detection.followAfterFlare(centroids, fr, 0, img_handle, _config()) is centroids
+
+    fr, img_handle, centroids = _flare(FRAMES[-1])
+    assert Detection.followAfterFlare(centroids, fr, None, img_handle, _config()) is centroids

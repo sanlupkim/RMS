@@ -875,6 +875,18 @@ def mergeDetections(detections, config, nrows, ncols, binning=1, fr=None, connec
     return detections
 
 
+# A flare, see followAfterFlare: a frame with this many saturated pixels and this many times brighter than the median
+#   of the FLARE_BASE_FRAMES frames before it. From it on the fireball is looked for around the position its last
+#   FLARE_TRACK_FRAMES frames put it in, within its motion in one frame and at least FLARE_MIN_RADIUS px. Chosen on 9
+#   fireballs with a manual reduction: their summed RMS error went from 10.3 to 8.4 px (9.2 px with 1.3 of the
+#   motion). The distance from a great circle alone is no guide here: within 0.6 of the motion it is as good, while
+#   the positions of one of the fireballs are 5 px off along the track
+FLARE_MIN_SATURATED = 20
+FLARE_RATIO = 2.0
+FLARE_BASE_FRAMES = 6
+FLARE_TRACK_FRAMES = 8
+FLARE_MIN_RADIUS = 5
+
 # Position of a bright object in an FR frame, see brightCore: fraction of its peak, and smallest number of pixels.
 #   On the FR files of 21 nights fewer pixels make the position of an ordinary meteor noisier
 FR_CORE_FRACTION = 0.65
@@ -902,6 +914,55 @@ def brightCore(signal, fraction, min_pixels):
         return lit
 
     return signal >= min(fraction*np.max(signal), np.partition(signal[lit], -min_pixels)[-min_pixels])
+
+
+def frCutouts(fr, line):
+    """ The cutouts of a line of the FR file: {frame: (top row, left column, cutout)}. """
+
+    return {int(t): (int(yc) - int(size)//2, int(xc) - int(size)//2, frame)
+        for t, yc, xc, size, frame in zip(fr.t[line], fr.yc[line], fr.xc[line], fr.size[line], fr.frames[line])}
+
+
+def calibratedCutout(cutout, ff, config, mask=None, flat_struct=None, dark=None):
+    """ The part of an FR cutout which is on the image, calibrated (dark, flat, mask) as the FF file was.
+
+    Arguments:
+        cutout: [tuple] Top row, left column and the cutout, see frCutouts.
+        ff: [FFStruct] The FF file.
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        mask: [MaskStructure] Mask of the detection. None by default.
+        flat_struct: [FlatStruct] Flat of the detection. None by default.
+        dark: [ndarray] Dark of the detection. None by default.
+
+    Return:
+        [tuple] The calibrated part (float32), the raw part, and its first and last (excluded) row and column.
+            None if the cutout is outside of the image.
+    """
+
+    nrows, ncols = ff.maxpixel.shape
+    y0, x0, cutout = cutout
+    y_a, y_b = max(y0, 0), min(y0 + cutout.shape[0], nrows)
+    x_a, x_b = max(x0, 0), min(x0 + cutout.shape[1], ncols)
+    if (y_a >= y_b) or (x_a >= x_b):
+        return None
+
+    # On the whole image, as the calibration frames are
+    frame = np.zeros((nrows, ncols), np.uint8)
+    frame[y_a:y_b, x_a:x_b] = cutout[y_a - y0:y_b - y0, x_a - x0:x_b - x0]
+    frame_raw = frame[y_a:y_b, x_a:x_b].copy()
+
+    if dark is not None:
+        frame = Image.applyDark(frame, dark)
+
+    if flat_struct is not None:
+        frame = Image.applyFlat(frame, flat_struct)
+
+    if mask is not None:
+        frame = MaskImage.applyMask(frame, mask)
+
+    return frame[y_a:y_b, x_a:x_b].astype(np.float32), frame_raw, y_a, y_b, x_a, x_b
 
 
 def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, dark=None, edge_filter=None,
@@ -977,8 +1038,7 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     y_track = np.polyfit(centroids[:, 1], centroids[:, 3], degree)
 
     rows = {int(row[1]): row for row in centroids}
-    cutouts = {int(t): (int(yc) - int(size)//2, int(xc) - int(size)//2, frame)
-        for t, yc, xc, size, frame in zip(fr.t[line], fr.yc[line], fr.xc[line], fr.size[line], fr.frames[line])}
+    cutouts = frCutouts(fr, line)
 
     def _offTrack(near, i, x, y):
         """ Whether a position in frame i is off the straight track of the centroids near it, by more than the
@@ -1005,28 +1065,11 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
         else:
             x_pred, y_pred = np.polyval(x_track, i), np.polyval(y_track, i)
 
-        # The part of the cutout on the image
-        y0, x0, cutout = cutouts[i]
-        y_a, y_b = max(y0, 0), min(y0 + cutout.shape[0], nrows)
-        x_a, x_b = max(x0, 0), min(x0 + cutout.shape[1], ncols)
-        if (y_a >= y_b) or (x_a >= x_b):
+        cutout = calibratedCutout(cutouts[i], ff, config, mask=mask, flat_struct=flat_struct, dark=dark)
+        if cutout is None:
             continue
 
-        # The raw frame on the whole image, calibrated as the FF file was
-        frame = np.zeros((nrows, ncols), np.uint8)
-        frame[y_a:y_b, x_a:x_b] = cutout[y_a - y0:y_b - y0, x_a - x0:x_b - x0]
-        frame_raw = frame[y_a:y_b, x_a:x_b].copy()
-
-        if dark is not None:
-            frame = Image.applyDark(frame, dark)
-
-        if flat_struct is not None:
-            frame = Image.applyFlat(frame, flat_struct)
-
-        if mask is not None:
-            frame = MaskImage.applyMask(frame, mask)
-
-        frame = frame[y_a:y_b, x_a:x_b].astype(np.float32)
+        frame, frame_raw, y_a, y_b, x_a, x_b = cutout
         ave = avepixel[y_a:y_b, x_a:x_b]
         std = stdpixel[y_a:y_b, x_a:x_b]
 
@@ -1163,6 +1206,125 @@ def cutSlowEnd(centroids, last):
             return centroids[:k]
 
     return centroids
+
+
+def followAfterFlare(centroids, fr, line, img_handle, config, mask=None, flat_struct=None, dark=None,
+        edge_filter=None):
+    """ Positions of a fireball from its first flare on, from the raw frames of the FR file. A flare leaves a glowing
+        trail which stays in its place and fades, while the fireball flies on. The two are first one elongated
+        object, then two, and the trail is often the brighter one: the centroid falls behind the fireball, and
+        in the end goes back to the trail. In every frame from the flare on the position is that of the light near the
+        place the fireball should be in by its motion in the frames before. A frame without light there, or with
+        light only at the rear of it (the trail), is removed. The photometry is not changed: it is of the fireball
+        and the trail together.
+
+    Arguments:
+        centroids: [ndarray] Centroids of the detection, all columns (frame, sequence number, X, Y,
+            intensity, background, SNR, saturated pixels), sorted by frame.
+        fr: [fr_struct] FR file of the FF file.
+        line: [int] Index of the FR line of the detection, None if it has none.
+        img_handle: [FrameInterface instance] Input of the detection, an FF file, calibrated.
+        config: [Config] Configuration object.
+
+    Keyword arguments:
+        mask: [MaskStructure] Mask of the detection. None by default.
+        flat_struct: [FlatStruct] Flat of the detection. None by default.
+        dark: [ndarray] Dark of the detection. None by default.
+        edge_filter: [CoordinateFilter] Filter of the centroids close to the edge or the mask. None by default.
+
+    Return:
+        [ndarray] The centroids, the same ones if there is no flare.
+    """
+
+    ff = img_handle.ff
+    if (line is None) or (img_handle.input_type != 'ff') or (config.deinterlace_order >= 0):
+        return centroids
+
+    bit_depth = Image.effectiveBitDepth(ff.maxpixel, config.bit_depth)
+    if bit_depth != 8:
+        return centroids
+
+    # The first flare, after enough frames to know the motion
+    flare = None
+    for k in range(4, len(centroids)):
+        base = np.median(centroids[max(0, k - FLARE_BASE_FRAMES):k, 4])
+        if (centroids[k, 7] >= FLARE_MIN_SATURATED) and (centroids[k, 4] >= FLARE_RATIO*base):
+            flare = k
+            break
+
+    if flare is None:
+        return centroids
+
+    gamma_wp = 2**bit_depth - 1
+    nrows = ff.nrows
+    cutouts = frCutouts(fr, line)
+
+    followed = [row for row in centroids[:flare]]
+    for row in centroids[flare:]:
+
+        # Where the fireball should be, and its motion
+        i = int(row[1])
+        near = np.array(followed[-FLARE_TRACK_FRAMES:])
+        vx, x_pred = np.polyfit(near[:, 1] - i, near[:, 2], 1)
+        vy, y_pred = np.polyfit(near[:, 1] - i, near[:, 3], 1)
+        speed = np.hypot(vx, vy)
+        radius = max(FLARE_MIN_RADIUS, speed)
+
+        cutout = None
+        if i in cutouts:
+            cutout = calibratedCutout(cutouts[i], ff, config, mask=mask, flat_struct=flat_struct, dark=dark)
+
+        # Only the FF file has this frame
+        if cutout is None:
+            if np.hypot(row[2] - x_pred, row[3] - y_pred) <= max(config.merge_det_max_distance, radius):
+                followed.append(row)
+            continue
+
+        frame, _, y_a, y_b, x_a, x_b = cutout
+        ave = ff.avepixel[y_a:y_b, x_a:x_b].astype(np.float32)
+        std = ff.stdpixel[y_a:y_b, x_a:x_b].astype(np.float32)
+        ys, xs = np.mgrid[y_a:y_b, x_a:x_b]
+        near_pred = (np.hypot(xs - x_pred, ys - y_pred) <= radius) & ((frame - ave) > (config.k1_det*std
+            + config.j1_det))
+        if np.count_nonzero(near_pred) < EXTEND_TRACK_MIN_PIXELS:
+            continue
+
+        if config.gamma != 1.0:
+            frame = Image.gammaCorrectionImage(frame, config.gamma, wp=gamma_wp, out_type=np.float32)
+            ave = Image.gammaCorrectionImage(ave, config.gamma, wp=gamma_wp, out_type=np.float32)
+
+        signal = np.clip(frame - ave, 0, None)*near_pred
+        weights = signal*brightCore(signal, FR_CORE_FRACTION, FR_CORE_MIN_PIXELS)
+        weights_sum = np.sum(weights)
+        if weights_sum == 0:
+            continue
+
+        x_centroid = float(np.sum(weights*xs)/weights_sum)
+        y_centroid = float(np.sum(weights*ys)/weights_sum)
+
+        # Only the trail behind the fireball
+        if (x_centroid - x_pred)*vx + (y_centroid - y_pred)*vy < -0.5*radius*speed:
+            continue
+
+        if edge_filter is not None:
+            _, valid = edge_filter.filterCoordinates(np.array([[x_centroid, y_centroid]]))
+            if not valid[0]:
+                continue
+
+        row = np.array(row)
+        row[2], row[3] = x_centroid, y_centroid
+        if config.deinterlace_order == -1:
+            row[0] = RollingShutterCorrection.correctFrameTime(i, y_centroid, nrows, config,
+                fps=rollingShutterFPS(img_handle, config),
+                cropped=RollingShutterCorrection.croppedInput(img_handle.input_type))
+        followed.append(row)
+
+    logDebug('Followed after a flare: {:d} of {:d} frames'.format(len(followed) - flare, len(centroids) - flare))
+
+    if len(followed) < config.line_minimum_frame_range_det:
+        return centroids
+
+    return np.array(followed)
 
 
 def extendTrack(centroids, img_handle, config, edge_filter=None, maxpixel_raw=None):
@@ -2812,7 +2974,16 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             known=known)] for (rho_cams, theta_cams, centroids), line, (_, _, known) in
             zip(meteor_detections, fr_lines, fr_detections)]
 
-        # On the FR file an added frame can be of the wake, where the FF file had the meteor in front of it
+    # From a flare on, the fireball and not the trail it leaves
+    if (fr is not None) and config.fr_photometry:
+        meteor_detections = [[rho_cams, theta_cams, followAfterFlare(centroids, fr, line, img_handle, config,
+            mask=mask, flat_struct=flat_struct, dark=dark, edge_filter=edge_filter)]
+            for (rho_cams, theta_cams, centroids), line in zip(meteor_detections, fr_lines)]
+
+    if config.extend_track:
+
+        # On the FR file an added frame can be of the wake, where the FF file had the meteor in front of it.
+        #   After the positions past a flare, which are of the trail until they are corrected
         meteor_detections = [[rho_cams, theta_cams, cutSlowEnd(centroids, known[-1, 1])]
             for (rho_cams, theta_cams, centroids), (_, _, known) in zip(meteor_detections, fr_detections)]
 
