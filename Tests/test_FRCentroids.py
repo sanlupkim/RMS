@@ -97,3 +97,36 @@ def test_frames_of_the_glow_at_the_edge_are_removed():
     assert result[0, 1] >= 52
     track = np.array([position(i) for i in result[:, 1]])
     assert np.max(np.hypot(*(result[:, 2:4] - track).T)) < 2
+
+
+def test_frames_added_after_the_flare():
+    """ The frames extendTrack adds after a flare get their light from the FR file, and the position too unless
+        the object there is the glowing trail, brightest at the place of the flare. """
+
+    fr, img_handle, centroids = _fireball(_position, 0)
+    trail_x, trail_y = _position(72)
+    for k, i in enumerate(FRAMES):
+        if i >= 72:
+            trail = _blob(trail_x, trail_y, 3., 400)
+            for j in np.arange(72, i + 0.1, 0.25):
+                trail = np.maximum(trail, _blob(*_position(j), sigma=2., peak=60))
+            fr.frames[0][k][40:-40] = np.clip(20 + trail, 0, 255).astype(np.uint8)
+
+    config = _config()
+    known = Detection.frCentroids(centroids[:20], fr, img_handle, config)
+    added = centroids[20:].copy()
+    added[:, 4] = 7
+    result = Detection.frCentroids(np.vstack((known, added)), fr, img_handle, config, line=0, known=known)
+
+    # What the FR file gave already is not changed
+    assert np.array_equal(result[:20], known)
+    assert np.array_equal(result[:, 1], FRAMES)
+
+    # The first frames of the flare are on the track: all from the FR file
+    assert np.hypot(result[20, 2] - _position(70)[0], result[20, 3] - _position(70)[1]) < 1
+
+    # Later the trail is far behind: the position of the FF file, the light of the FR file
+    track = np.array([_position(i) for i in result[:, 1]])
+    assert np.array_equal(result[-3:, 2:4], added[-3:, 2:4])
+    assert np.max(np.hypot(*(result[:, 2:4] - track).T)) < 17
+    assert np.min(result[20:, 4]) > 1000

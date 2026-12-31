@@ -904,7 +904,8 @@ def brightCore(signal, fraction, min_pixels):
     return signal >= min(fraction*np.max(signal), np.partition(signal[lit], -min_pixels)[-min_pixels])
 
 
-def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, dark=None, edge_filter=None):
+def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, dark=None, edge_filter=None,
+        line=None, known=None):
     """ Centroids and photometry of a detection from the raw frames of the FR file, where it has them.
 
     An FF file keeps one value per pixel: the maximum, and the frame it was in. A pixel lit in several frames
@@ -934,6 +935,11 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
         flat_struct: [FlatStruct] Flat of the detection. None by default.
         dark: [ndarray] Dark of the detection. None by default.
         edge_filter: [CoordinateFilter] Filter of the centroids close to the edge or the mask. None by default.
+        line: [int] Index of the FR line of the detection. None by default, when it is found by the centroids.
+        known: [ndarray] Centroids of the detection which are from the FR file already, before extendTrack added
+            frames to them. These frames are left as they are. An added frame whose object in the FR file is off
+            the track keeps the position from the FF file: after the flare of a fireball its glowing trail is
+            brighter than the fireball itself. None by default, when all frames are computed.
 
     Return:
         [ndarray] The centroids, with the frames held by the FR file computed from it.
@@ -947,7 +953,8 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     if bit_depth != 8:
         return centroids
 
-    line = frLineOf(centroids, fr)
+    if line is None:
+        line = frLineOf(centroids, fr)
     if line is None:
         return centroids
 
@@ -973,10 +980,23 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
     cutouts = {int(t): (int(yc) - int(size)//2, int(xc) - int(size)//2, frame)
         for t, yc, xc, size, frame in zip(fr.t[line], fr.yc[line], fr.xc[line], fr.size[line], fr.frames[line])}
 
+    def _offTrack(near, i, x, y):
+        """ Whether a position in frame i is off the straight track of the centroids near it, by more than the
+            tolerance of sameEvent. """
+
+        x_near = np.polyfit(near[:, 1], near[:, 2], 1)
+        y_near = np.polyfit(near[:, 1], near[:, 3], 1)
+        carried = np.min(np.abs(near[:, 1] - i))
+        tolerance = config.merge_det_max_distance + 0.1*np.hypot(x_near[0], y_near[0])*carried
+
+        return np.hypot(np.polyval(x_near, i) - x, np.polyval(y_near, i) - y) > tolerance
+
+    known_frames = set() if known is None else set(known[:, 1].astype(int))
+
     from_fr = []
     for i in range(int(centroids[0, 1]), int(centroids[-1, 1]) + 1):
 
-        if i not in cutouts:
+        if (i not in cutouts) or (i in known_frames):
             continue
 
         # Where the object should be
@@ -1040,6 +1060,14 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
         x_centroid = float(np.sum(weights*source_xs)/weights_sum)
         y_centroid = float(np.sum(weights*source_ys)/weights_sum)
 
+        if len(known_frames) >= MERGE_MIN_CENTROIDS_DIRECTION:
+            nearest_known = np.sort(np.argsort(np.abs(known[:, 1] - i), kind='stable')[
+                :MERGE_MIN_CENTROIDS_DIRECTION])
+            if _offTrack(known[nearest_known], i, x_centroid, y_centroid):
+                if i not in rows:
+                    continue
+                x_centroid, y_centroid = rows[i][2], rows[i][3]
+
         if edge_filter is not None:
             _, valid = edge_filter.filterCoordinates(np.array([[x_centroid, y_centroid]]))
             if not valid[0]:
@@ -1072,12 +1100,9 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
         for near, outside in ((from_fr[:MERGE_MIN_CENTROIDS_DIRECTION], [i for i in rows if i < from_fr[0]]),
                 (from_fr[-MERGE_MIN_CENTROIDS_DIRECTION:], [i for i in rows if i > from_fr[-1]])):
 
-            x_near = np.polyfit(near, [rows[i][2] for i in near], 1)
-            y_near = np.polyfit(near, [rows[i][3] for i in near], 1)
+            near = np.array([rows[i] for i in near])
             for i in outside:
-                carried = min(abs(i - near[0]), abs(i - near[-1]))
-                tolerance = config.merge_det_max_distance + 0.1*np.hypot(x_near[0], y_near[0])*carried
-                if np.hypot(np.polyval(x_near, i) - rows[i][2], np.polyval(y_near, i) - rows[i][3]) > tolerance:
+                if _offTrack(near, i, rows[i][2], rows[i][3]):
                     del rows[i]
 
     # A short meteor at the edge is kept as it was found rather than cut below the smallest detection
@@ -2765,7 +2790,9 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
         connected=connected)
 
     # Centroids and photometry of the frames the FR file holds
+    fr_lines = [None]*len(meteor_detections)
     if (fr is not None) and config.fr_photometry:
+        fr_lines = [frLineOf(centroids, fr) for _, _, centroids in meteor_detections]
         meteor_detections = [[rho_cams, theta_cams, frCentroids(centroids, fr, img_handle, config, mask=mask,
             flat_struct=flat_struct, dark=dark, edge_filter=edge_filter)]
             for rho_cams, theta_cams, centroids in meteor_detections]
@@ -2773,9 +2800,17 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
     # Frames of the detections the thresholds missed, at their ends and inside them. After the FR photometry,
     #   which finds the FR line of a detection by its centroids: the frames added outside the cutouts would hide it
     if config.extend_track:
+        fr_detections = meteor_detections
         meteor_detections = [[rho_cams, theta_cams, extendTrack(centroids, img_handle, config,
             edge_filter=edge_filter, maxpixel_raw=(ff_maxpixel_raw if (img_handle.input_type == 'ff') else None))]
             for rho_cams, theta_cams, centroids in meteor_detections]
+
+        # The frames added are from the FF file, also the ones the FR file holds. At the flare of a fireball the
+        #   FF file has only the glow which was not overwritten by the other frames
+        meteor_detections = [[rho_cams, theta_cams, centroids if line is None else frCentroids(centroids, fr,
+            img_handle, config, mask=mask, flat_struct=flat_struct, dark=dark, edge_filter=edge_filter, line=line,
+            known=known)] for (rho_cams, theta_cams, centroids), line, (_, _, known) in
+            zip(meteor_detections, fr_lines, fr_detections)]
 
         # Two pieces extended along one track can meet. Without the FR file, whose pieces are merged by now
         meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows,
