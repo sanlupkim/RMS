@@ -1037,11 +1037,55 @@ def frCentroids(centroids, fr, img_handle, config, mask=None, flat_struct=None, 
 
 # Track extension on FF files: threshold in standard deviations over the avepixel (no j1_det: the end of a meteor
 #   on a dark sky is lost to the fixed offset), smallest group of pixels, missed frames in a row which end it, and
-#   the most frames added at either end
+#   the most frames added at either end. The smallest speed of the frames added at the end, relative to the speed
+#   of the last EXTEND_TRACK_SPEED_FRAMES frames of the detection
 EXTEND_TRACK_K = 3.0
 EXTEND_TRACK_MIN_PIXELS = 3
 EXTEND_TRACK_MAX_MISSES = 2
 EXTEND_TRACK_MAX_FRAMES = 50
+EXTEND_TRACK_MIN_SPEED = 0.7
+EXTEND_TRACK_SPEED_FRAMES = 8
+
+
+def cutSlowEnd(centroids, last):
+    """ Remove the frames added at the end of a detection from the first one on in which the object is slower than
+        the meteor. The light there is the wake or the train, which stays behind when the meteor itself is too faint
+        to see, and in a trajectory it would look like deceleration.
+
+        The speed in an added frame is the mean one since the last frame of the detection, along its motion: from
+        one frame to the next, the error of the centroids is too large a part of the motion.
+
+    Arguments:
+        centroids: [ndarray] Centroids of the detection with the frames added, all columns (frame, sequence
+            number, X, Y, ...), sorted by frame.
+        last: [int] Sequence number of the last frame of the detection before frames were added.
+
+    Return:
+        [ndarray] The centroids without the slow end.
+    """
+
+    own = centroids[centroids[:, 1] <= last][-EXTEND_TRACK_SPEED_FRAMES:]
+    if (len(own) < 3) or (len(centroids) == 0) or (centroids[-1, 1] <= last):
+        return centroids
+
+    vx = np.polyfit(own[:, 1] - last, own[:, 2], 1)[0]
+    vy = np.polyfit(own[:, 1] - last, own[:, 3], 1)[0]
+    speed = np.hypot(vx, vy)
+
+    # Slower than 1 px per frame, the error of the centroids hides the motion
+    if speed < 1:
+        return centroids
+
+    for k in range(len(centroids)):
+        if centroids[k, 1] <= last:
+            continue
+
+        moved = ((centroids[k, 2] - own[-1, 2])*vx + (centroids[k, 3] - own[-1, 3])*vy)/speed
+        if moved < EXTEND_TRACK_MIN_SPEED*speed*(centroids[k, 1] - own[-1, 1]):
+            logDebug('Slow end of the track: {:d} frames removed'.format(len(centroids) - k))
+            return centroids[:k]
+
+    return centroids
 
 
 def extendTrack(centroids, img_handle, config, edge_filter=None, maxpixel_raw=None):
@@ -1051,7 +1095,8 @@ def extendTrack(centroids, img_handle, config, edge_filter=None, maxpixel_raw=No
         EXTEND_TRACK_K standard deviations over the avepixel, of EXTEND_TRACK_MIN_PIXELS pixels or more, nearest
         to where the track puts it and at most merge_det_max_distance px (or half the motion in one frame) from
         it. Noise rarely makes such a group: in a random 17x17 px box of an FF file, 99% hold at most one pixel
-        of a given frame above 3 sigma. An end stops after EXTEND_TRACK_MAX_MISSES frames in a row without it.
+        of a given frame above 3 sigma. An end stops after EXTEND_TRACK_MAX_MISSES frames in a row without it, and
+        the end of the meteor also where the object slows down (see cutSlowEnd).
         Centroid and photometry as on the FF file in detectMeteors.
 
         Only for FF files of progressive video.
@@ -1177,10 +1222,12 @@ def extendTrack(centroids, img_handle, config, edge_filter=None, maxpixel_raw=No
                 misses = 0
             i += step
 
-    added = len(rows) - len(centroids)
+    extended = cutSlowEnd(np.array([rows[i] for i in sorted(rows)]), last)
+
+    added = len(extended) - len(centroids)
     logDebug('Track extension: {:d} frames added'.format(added))
 
-    return np.array([rows[i] for i in sorted(rows)])
+    return extended
 
 
 def checkWhiteRatio(img_thres, ff, max_white_ratio, diagnostics=None):

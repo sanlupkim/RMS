@@ -595,3 +595,47 @@ def test_extend_track_adds_the_faint_ends_and_gaps():
     # Only noise around the same track: nothing added
     img_handle = makeTrackFF({i: levels[i] for i in detected})
     assert [int(c[1]) for c in Detection.extendTrack(centroids, img_handle, config)] == detected
+
+
+def test_extend_track_stops_at_the_wake():
+    """ After the last detected frame of a meteor the light left behind it is seen for some frames more, moving at
+        less than EXTEND_TRACK_MIN_SPEED of its speed. Those frames are not added, the ones before them are. At the
+        start of the meteor nothing is cut.
+    """
+
+    import RMS.ConfigReader as cr
+
+    config = cr.Config()
+    config.deinterlace_order = -2
+    config.gamma = 1.0
+
+    # 10 px per frame, detected 104-110, the meteor itself seen up to 112, then the wake, 4 px per frame
+    img_handle = makeTrackFF({i: 60 for i in range(104, 111)})
+    centroids = np.array([[i, i, 50 + 10*(i - 100), 100, 100, 40, 10, 0] for i in range(104, 111)],
+        dtype=np.float64)
+
+    def addObject(i, x):
+        img_handle.ff.maxpixel[99:102, x - 1:x + 2] = 58
+        img_handle.ff.maxframe[99:102, x - 1:x + 2] = i
+
+    addObject(111, 160)
+    addObject(112, 167)
+    extended = Detection.extendTrack(centroids, img_handle, config)
+    assert [int(c[1]) for c in extended] == list(range(104, 113))
+
+    addObject(112, 163)
+    img_handle.ff.maxframe[99:102, 165:169] = 0
+    extended = Detection.extendTrack(centroids, img_handle, config)
+    assert [int(c[1]) for c in extended] == list(range(104, 112))
+
+    # Slow from the first added frame on: the detection stays as it was
+    img_handle = makeTrackFF({i: 60 for i in range(104, 111)})
+    addObject(111, 155)
+    extended = Detection.extendTrack(centroids, img_handle, config)
+    assert [int(c[1]) for c in extended] == list(range(104, 111))
+
+    # A slow start is not the wake
+    img_handle = makeTrackFF({i: 60 for i in range(104, 111)})
+    addObject(103, 85)
+    extended = Detection.extendTrack(centroids, img_handle, config)
+    assert [int(c[1]) for c in extended] == list(range(103, 111))
