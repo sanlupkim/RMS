@@ -2812,6 +2812,10 @@ def detectMeteors(img_handle, config, flat_struct=None, dark=None, mask=None, as
             known=known)] for (rho_cams, theta_cams, centroids), line, (_, _, known) in
             zip(meteor_detections, fr_lines, fr_detections)]
 
+        # On the FR file an added frame can be of the wake, where the FF file had the meteor in front of it
+        meteor_detections = [[rho_cams, theta_cams, cutSlowEnd(centroids, known[-1, 1])]
+            for (rho_cams, theta_cams, centroids), (_, _, known) in zip(meteor_detections, fr_detections)]
+
         # Two pieces extended along one track can meet. Without the FR file, whose pieces are merged by now
         meteor_detections = mergeDetections(meteor_detections, config, img_handle.ff.nrows,
             img_handle.ff.ncols, binning=(config.detection_binning_factor if (img_handle.input_type != 'ff') else 1),

@@ -537,3 +537,47 @@ def test_same_object_found_twice_on_a_curved_track():
     config = cr.Config()
     assert Detection.sameEvent(whole, piece, config)
     assert not Detection.sameEvent(whole, beside, config)
+
+
+def test_frames_slow_on_the_FR_file_are_removed(tmp_path, monkeypatch):
+    """ extendTrack adds frames at the speed of the meteor, and on the FR file they are of the wake behind it. The
+        detection ends before them. """
+
+    ff_name, _ = writeWideMeteorFFandFR(str(tmp_path))
+    config = cr.Config()
+    config.width, config.height = FF_WIDTH, FF_HEIGHT
+    config.gamma = 1.0
+
+    def detect():
+        img_handle = detectInputType(os.path.join(str(tmp_path), ff_name), config, skip_ff_dir=True,
+                                     detection=True)
+        detections = Detection.detectMeteors(img_handle, config)
+        assert len(detections) == 1
+
+        return np.array(detections[0][2])
+
+    # The detection without added frames
+    monkeypatch.setattr(Detection, 'extendTrack', lambda centroids, *args, **kwargs: centroids)
+    own = detect()
+
+    # Three more frames on the track, and where the FR file puts the last two
+    frCentroids = Detection.frCentroids
+
+    def addThree(centroids, *args, **kwargs):
+        step = (centroids[-1] - centroids[-9])/8
+        return np.vstack([centroids] + [centroids[-1] + k*step for k in (1, 2, 3)])
+
+    def onFR(centroids, *args, **kwargs):
+        if kwargs.get('known') is None:
+            return frCentroids(centroids, *args, **kwargs)
+
+        centroids = np.array(centroids)
+        centroids[-2:, 2:4] = centroids[-4, 2:4]
+        return centroids
+
+    monkeypatch.setattr(Detection, 'extendTrack', addThree)
+    monkeypatch.setattr(Detection, 'frCentroids', onFR)
+    extended = detect()
+
+    assert len(extended) == len(own) + 1
+    assert np.allclose(extended[:-1], own)
