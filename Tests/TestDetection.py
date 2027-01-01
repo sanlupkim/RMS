@@ -520,3 +520,23 @@ def test_split_centroids_scales_the_jump_by_the_frames_missed():
     # A jump too long for the frames in between still splits
     far = centroids[:5] + [[76.1, 76, 990.0, 180.0, 32]]
     assert [len(s) for s in Detection.splitCentroids(far, 30)] == [5, 1]
+
+
+def test_split_centroids_checks_every_stretch_with_its_own_step():
+    """ A faint track (DE0018, 2025-12-16 04:24:24 UTC), seen in a part of the frames.
+        Split only once, with the median step of the whole line, the first 12 centroids stayed together, and
+        filterCentroids stripped them at the gaps until fewer than 4 were left: the track was lost.
+    """
+
+    track = [(20.0, 1149.5, 712.5), (21.0, 1148.4, 707.4), (22.0, 1148.1, 701.7), (23.0, 1148.0, 699.0),
+        (24.0, 1146.6, 691.5), (27.9, 1145.2, 670.0), (33.9, 1142.0, 637.7), (35.9, 1140.0, 626.0),
+        (36.9, 1139.7, 622.5), (38.9, 1138.4, 612.0), (39.8, 1137.8, 606.5), (42.8, 1135.5, 591.5),
+        (51.8, 1129.8, 546.2), (54.7, 1126.5, 532.0), (59.7, 1122.7, 508.0), (66.7, 1117.4, 478.0)]
+    centroids = [[frame, int(frame), x, y, 100] for frame, x, y in track]
+
+    stretches = Detection.splitCentroids(centroids, 30)
+
+    # No centroid is lost in the split, and both dense parts survive the filter
+    assert [c for stretch in stretches for c in stretch] == centroids
+    kept = [len(Detection.filterCentroids(stretch, 2, 30)) for stretch in stretches]
+    assert sum(n >= 4 for n in kept) == 2

@@ -1170,7 +1170,14 @@ def splitCentroids(centroids, max_distance, frame_gap_multiplier=3.5):
 
         stretches[-1].append(centroid)
 
-    return stretches
+    if len(stretches) == 1:
+        return stretches
+
+    # Check every stretch again with its own median step, which is the one filterCentroids uses: on a faint track
+    #   the sparse part raises the median of the whole line, and filterCentroids then strips the dense part at the
+    #   gaps left in it until too few centroids remain
+    return [part for stretch in stretches
+        for part in splitCentroids(stretch, max_distance, frame_gap_multiplier=frame_gap_multiplier)]
 
 
 def filterCentroids(centroids, centroid_max_deviation, max_distance):
